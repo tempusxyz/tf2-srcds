@@ -1,0 +1,122 @@
+# Builds a minimal TF2 dedicated server image (server from steamcmd, no maps), pushed to
+# ghcr.io/<owner>/<repo> as latest, <game version> and <UTC build stamp>.
+# docker/plan.sh decides whether to build by comparing Steam's required version with the steam.required_version label on :latest; after a
+# push, docker/cleanup.sh deletes everything but the current and previous game versions.
+# Started manually on another branch, it always builds, and every tag gets a
+# "-<sanitized branch>" suffix; each branch's images are cleaned up separately.
+name: tf2 srcds image
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Force build (skip the version check)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time per branch. A manual run cancels the branch's running one; a scheduled run
+  # waits for it. Cancelling is safe at any step: an interrupted push or cleanup is redone or
+  # caught up by the next build (plan.sh compares with latest, cleanup.sh lists everything).
+  group: tf2-srcds-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55   # covers check, build and cleanup
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7 # v7.0.1
+
+      - name: Ensure skopeo
+        run: command -v skopeo || { sudo apt-get update -q && sudo apt-get install -yq skopeo; }
+
+      - name: Check Steam version against the published image
+        id: plan
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          FORCE: ${{ inputs.force || false }}
+          # Empty on the default branch, which scheduled runs always use.
+          BRANCH: ${{ github.event_name != 'schedule' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch) && github.ref_name || '' }}
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: bash docker/plan.sh
+
+      # The suffix comes from plan.sh rather than this action's own branch handling, because
+      # plan.sh and cleanup.sh must agree with the tags exactly.
+      - name: Tags and labels
+        id: meta
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/metadata-action@v6 # v6.2.0
+        with:
+          images: ${{ steps.plan.outputs.image }}
+          flavor: |
+            latest=false
+            suffix=${{ steps.plan.outputs.suffix }}
+          tags: |
+            type=raw,value=${{ steps.plan.outputs.version }}
+            type=raw,value={{date 'YYYYMMDD-HHmmss'}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=tf2-srcds
+            org.opencontainers.image.description=Minimal TF2 dedicated server (no maps)
+            org.opencontainers.image.version=${{ steps.plan.outputs.version }}
+
+      - uses: docker/setup-buildx-action@v4 # v4.4.1
+        if: steps.plan.outputs.build == 'true'
+
+      - uses: docker/login-action@v4 # v4.8.0
+        if: steps.plan.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ steps.plan.outputs.version }}${{ steps.plan.outputs.suffix }}
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/build-push-action@v7 # v7.4.0
+        with:
+          context: docker
+          push: true
+          provenance: false   # a single manifest per image, no untagged children
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            REQUIRED_VERSION=${{ steps.plan.outputs.version }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Delete all but the current and previous versions
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          SUFFIX: ${{ steps.plan.outputs.suffix }}
+          OWNER: ${{ github.repository_owner }}
+        run: bash docker/cleanup.sh
+
+      - name: Disk usage
+        if: always() && steps.plan.outputs.build == 'true'
+        run: df -h /; docker system df
+
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          workflow=${GITHUB_WORKFLOW_REF%%@*}   # <owner>/<repo>/.github/workflows/<file>@<ref>
+          workflow=${workflow##*/}
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/enable"
