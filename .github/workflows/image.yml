@@ -2,6 +2,8 @@
 # ghcr.io/<owner>/<repo> as latest, <game version> and <UTC build stamp>.
 # docker/plan.sh decides whether to build by comparing Steam's required version with the steam.required_version label on :latest; after a
 # push, docker/cleanup.sh deletes everything but the current and previous game versions.
+# After a default-branch build for a new game version (or a forced one), it starts the tempus-srcds
+# image workflow, which builds on this image's latest.
 # Started manually on another branch, it always builds, and every tag gets a
 # "-<sanitized branch>" suffix; each branch's images are cleaned up separately.
 name: tf2 srcds image
@@ -91,6 +93,26 @@ jobs:
           build-args: |
             REQUIRED_VERSION=${{ steps.plan.outputs.version }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # Before the cleanup, so a failed cleanup doesn't hold up the Tempus image. The app is installed
+      # on tempus-srcds with Actions read and write; this repo's GITHUB_TOKEN can't start workflows there.
+      - name: Token for tempus-srcds
+        id: app
+        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.suffix == '' && (steps.plan.outputs.new_version == 'true' || inputs.force)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.TEMPUS_SRCDS_TRIGGER_APP_ID }}
+          private-key: ${{ secrets.TEMPUS_SRCDS_TRIGGER_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: tempus-srcds
+          permission-actions: write
+
+      - name: Start the tempus-srcds build
+        if: steps.app.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        # With no inputs it builds tf2-srcds latest into tempus-srcds latest.
+        run: gh workflow run image.yml --repo "$GITHUB_REPOSITORY_OWNER/tempus-srcds" --ref main
 
       - name: Delete all but the current and previous versions
         if: steps.plan.outputs.build == 'true'

@@ -9,7 +9,8 @@
 #       SKOPEO  skopeo command (default "skopeo")
 #       REGISTRY_USER / REGISTRY_PASSWORD  optional credentials for skopeo
 # Out:  build=true|false, version=<n>, suffix=<tag suffix, empty on the default
-#       branch>, image=<lowercased IMAGE> in $GITHUB_OUTPUT (or stdout)
+#       branch>, image=<lowercased IMAGE>, new_version=true|false (Steam's version differs from
+#       the one on latest<suffix>, or there is none) in $GITHUB_OUTPUT (or stdout)
 set -euo pipefail
 : "${IMAGE:?}"
 FORCE=${FORCE:-false}; SKOPEO=${SKOPEO:-skopeo}
@@ -43,6 +44,9 @@ if info=$(inspect "latest$suffix"); then
     digest=$(jq -r '.Digest // empty' <<<"$info")
 fi
 
+new_version=false
+[ "$version" = "$current" ] || new_version=true
+
 build=true
 if [ "$FORCE" = true ]; then action="build (forced)"
 elif [ -n "$suffix" ]; then action="build (branch)"
@@ -55,7 +59,7 @@ else action="up to date"; build=false
 fi
 echo ">> steam=$version image=${current:-none} (tag suffix: ${suffix:-none}) -> $action" >&2
 
-printf 'build=%s\nversion=%s\nsuffix=%s\nimage=%s\n' \
-    "$build" "$version" "$suffix" "$image" >> "${GITHUB_OUTPUT:-/dev/stdout}"
+printf 'build=%s\nversion=%s\nsuffix=%s\nimage=%s\nnew_version=%s\n' \
+    "$build" "$version" "$suffix" "$image" "$new_version" >> "${GITHUB_OUTPUT:-/dev/stdout}"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '| Steam version | image version | action |\n|---|---|---|\n| %s | %s | %s |\n' \
     "$version" "${current:-none}" "$action" >> "$GITHUB_STEP_SUMMARY"

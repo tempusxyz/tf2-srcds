@@ -12,6 +12,11 @@ builds only when Steam requires a different version than `latest` has.
 | `<version>` | that TF2 version; only the current and the previous one are kept |
 | `<YYYYMMDD-HHMMSS>` | when that image was built (UTC) |
 
+After a build on the default branch for a new TF2 version, or a forced one, it starts the
+[tempus-srcds](https://github.com/tempusxyz/tempus-srcds) image build, which builds on `latest`. That
+uses a GitHub App installed on tempus-srcds with Actions read and write, whose ID and private key are
+the secrets `TEMPUS_SRCDS_TRIGGER_APP_ID` and `TEMPUS_SRCDS_TRIGGER_APP_KEY`.
+
 Run manually on another branch, it always builds, and each tag gets a `-<branch>` suffix
 (`latest-my-branch`, with characters that tags don't allow replaced by `-`). Two versions are kept
 per branch.
