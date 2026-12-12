@@ -4,7 +4,9 @@ Minimal Team Fortress 2 dedicated server images (Linux, no maps: bring your own)
 `docker/` and published to `ghcr.io/<owner>/tf2-srcds` by `.github/workflows/image.yml`.
 
 The workflow runs every 3 hours (at :17 UTC) or on demand (`workflow_dispatch`, with `force` to rebuild), and
-builds only when Steam requires a different version than `latest` has.
+builds only when Steam requires a newer version than `latest` has, or serves another build of the
+server. Steam can announce a version before it serves the files; a run then waits up to 30 minutes for
+them, and otherwise leaves it to the next run. The version tag is always the version that was downloaded.
 
 | Tag | Image |
 |---|---|
@@ -12,7 +14,7 @@ builds only when Steam requires a different version than `latest` has.
 | `<version>` | that TF2 version; only the current and the previous one are kept |
 | `<YYYYMMDD-HHMMSS>` | when that image was built (UTC) |
 
-After a build on the default branch for a new TF2 version, or a forced one, it starts the
+After a build on the default branch with new server files, or a forced one, it starts the
 [tempus-srcds](https://github.com/tempusxyz/tempus-srcds) image build, which builds on `latest`. That
 uses a GitHub App installed on tempus-srcds with Actions read and write, whose ID and private key are
 the secrets `TEMPUS_SRCDS_TRIGGER_APP_ID` and `TEMPUS_SRCDS_TRIGGER_APP_KEY`.

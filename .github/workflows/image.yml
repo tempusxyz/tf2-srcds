@@ -1,8 +1,10 @@
 # Builds a minimal TF2 dedicated server image (server from steamcmd, no maps), pushed to
 # ghcr.io/<owner>/<repo> as latest, <game version> and <UTC build stamp>.
-# docker/plan.sh decides whether to build by comparing Steam's required version with the steam.required_version label on :latest; after a
-# push, docker/cleanup.sh deletes everything but the current and previous game versions.
-# After a default-branch build for a new game version (or a forced one), it starts the tempus-srcds
+# docker/plan.sh decides whether to build by comparing Steam's required version and the server's build
+# ID with the labels on :latest. Steam can announce a version before it serves the files, so
+# docker/wait-depot.sh waits for them. Tags and labels are those of the version that was downloaded.
+# After a push, docker/cleanup.sh deletes everything but the current and previous game versions.
+# After a default-branch build with new server files (or a forced one), it starts the tempus-srcds
 # image workflow, which builds on this image's latest.
 # Started manually on another branch, it always builds, and every tag gets a
 # "-<sanitized branch>" suffix; each branch's images are cleaned up separately.
@@ -31,7 +33,7 @@ concurrency:
 jobs:
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 55   # covers check, build and cleanup
+    timeout-minutes: 55   # up to 30 to wait for Steam, up to 8 of download retries; a build takes about 7
     permissions:
       contents: read
       packages: write
@@ -52,11 +54,53 @@ jobs:
           REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: bash docker/plan.sh
 
+      - name: Wait for Steam to serve the announced version
+        id: wait
+        if: steps.plan.outputs.build == 'true'
+        env:
+          WAIT: ${{ steps.plan.outputs.wait }}
+          CURRENT_BUILD: ${{ steps.plan.outputs.current_build }}
+        run: bash docker/wait-depot.sh
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.wait.outputs.ready == 'true'
+
+      # Only the download stage, for the version it really got. The build below reuses it from the
+      # builder's cache, so REQUIRED_VERSION must be the same in both.
+      - name: Download the server
+        if: steps.wait.outputs.ready == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker
+          target: version
+          outputs: type=local,dest=${{ runner.temp }}/srcds
+          build-args: |
+            REQUIRED_VERSION=${{ steps.plan.outputs.version }}
+
+      - name: Downloaded version
+        id: version
+        if: steps.wait.outputs.ready == 'true'
+        env:
+          CURRENT_VERSION: ${{ steps.plan.outputs.current_version }}
+          CURRENT_BUILD: ${{ steps.plan.outputs.current_build }}
+        run: |
+          file="$RUNNER_TEMP/srcds/.srcds-image"
+          version=$(sed -nE 's/^VERSION=([0-9]+)$/\1/p' "$file")
+          build_id=$(sed -nE 's/^BUILD_ID=([0-9]+)$/\1/p' "$file")
+          [ -n "$version" ] && [ -n "$build_id" ] || { echo "!! unexpected $file"; cat "$file"; exit 1; }
+          # changed: other server files than in the published image (an image from before
+          # steam.build_id was added only has its version to compare)
+          changed=false
+          [ "$version" = "$CURRENT_VERSION" ] || changed=true
+          [ -z "$CURRENT_BUILD" ] || [ "$build_id" = "$CURRENT_BUILD" ] || changed=true
+          echo ">> downloaded version $version, build $build_id (published: ${CURRENT_VERSION:-none}, ${CURRENT_BUILD:-unknown})"
+          printf 'version=%s\nbuild_id=%s\nchanged=%s\n' "$version" "$build_id" "$changed" >> "$GITHUB_OUTPUT"
+
       # The suffix comes from plan.sh rather than this action's own branch handling, because
       # plan.sh and cleanup.sh must agree with the tags exactly.
       - name: Tags and labels
         id: meta
-        if: steps.plan.outputs.build == 'true'
+        if: steps.wait.outputs.ready == 'true'
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.plan.outputs.image }}
@@ -64,26 +108,23 @@ jobs:
             latest=false
             suffix=${{ steps.plan.outputs.suffix }}
           tags: |
-            type=raw,value=${{ steps.plan.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.version }}
             type=raw,value={{date 'YYYYMMDD-HHmmss'}}
             type=raw,value=latest
           labels: |
             org.opencontainers.image.title=tf2-srcds
             org.opencontainers.image.description=Minimal TF2 dedicated server (no maps)
-            org.opencontainers.image.version=${{ steps.plan.outputs.version }}
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.plan.outputs.build == 'true'
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: steps.plan.outputs.build == 'true'
+        if: steps.wait.outputs.ready == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ steps.plan.outputs.version }}${{ steps.plan.outputs.suffix }}
-        if: steps.plan.outputs.build == 'true'
+      - name: Build and push ${{ steps.version.outputs.version }}${{ steps.plan.outputs.suffix }}
+        if: steps.wait.outputs.ready == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker
@@ -92,13 +133,15 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             REQUIRED_VERSION=${{ steps.plan.outputs.version }}
+            VERSION=${{ steps.version.outputs.version }}
+            BUILD_ID=${{ steps.version.outputs.build_id }}
           labels: ${{ steps.meta.outputs.labels }}
 
       # Before the cleanup, so a failed cleanup doesn't hold up the Tempus image. The app is installed
       # on tempus-srcds with Actions read and write; this repo's GITHUB_TOKEN can't start workflows there.
       - name: Token for tempus-srcds
         id: app
-        if: steps.plan.outputs.build == 'true' && steps.plan.outputs.suffix == '' && (steps.plan.outputs.new_version == 'true' || inputs.force)
+        if: steps.wait.outputs.ready == 'true' && steps.plan.outputs.suffix == '' && (steps.version.outputs.changed == 'true' || inputs.force)
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.TEMPUS_SRCDS_TRIGGER_APP_ID }}
@@ -115,17 +158,17 @@ jobs:
         run: gh workflow run image.yml --repo "$GITHUB_REPOSITORY_OWNER/tempus-srcds" --ref main
 
       - name: Delete all but the current and previous versions
-        if: steps.plan.outputs.build == 'true'
+        if: steps.wait.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ steps.plan.outputs.image }}
-          VERSION: ${{ steps.plan.outputs.version }}
+          VERSION: ${{ steps.version.outputs.version }}
           SUFFIX: ${{ steps.plan.outputs.suffix }}
           OWNER: ${{ github.repository_owner }}
         run: bash docker/cleanup.sh
 
       - name: Disk usage
-        if: always() && steps.plan.outputs.build == 'true'
+        if: always() && steps.wait.outputs.ready == 'true'
         run: df -h /; docker system df
 
   keepalive:

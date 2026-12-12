@@ -13,6 +13,11 @@ ARG REQUIRED_VERSION=
 RUN REQUIRED_VERSION="${REQUIRED_VERSION}" \
     bash /usr/local/bin/prepare.sh
 
+# Only the downloaded version and build ID, as a file: the workflow builds this first (with
+# --output type=local) and tags the image accordingly.
+FROM scratch AS version
+COPY --from=download /srv/srcds/.srcds-image /
+
 # srcds loads the 32-bit libncurses/libtinfo 5, which Debian no longer packages.
 FROM ${BASE} AS ncurses
 ENV DEBIAN_FRONTEND=noninteractive
@@ -66,15 +71,21 @@ RUN adduser --uid 5000 --disabled-password --gecos "" steam-docker \
  && chown -R 5000:5000 /home/steam-docker /srv/srcds
 
 COPY --from=download --chown=5000:5000 /srv/srcds /srv/srcds
+# What the image is labelled (and tagged) as. The check makes sure that it's what it contains.
+ARG VERSION=
+ARG BUILD_ID=
+RUN { [ -z "$VERSION" ] || grep -qx "VERSION=$VERSION" /srv/srcds/.srcds-image; } \
+ && { [ -z "$BUILD_ID" ] || grep -qx "BUILD_ID=$BUILD_ID" /srv/srcds/.srcds-image; } \
+ || { echo "!! not version $VERSION, build $BUILD_ID:"; cat /srv/srcds/.srcds-image; exit 1; } >&2
 
 USER steam-docker
 ENV USER=steam-docker HOME=/home/steam-docker
 ENV STEAMCMD=$HOME/steamcmd
 
-ARG REQUIRED_VERSION=
 # The org.opencontainers.image.* labels are set by the workflow (docker/metadata-action).
 LABEL steam.app_id="232250" \
-      steam.required_version="${REQUIRED_VERSION}" \
+      steam.required_version="${VERSION}" \
+      steam.build_id="${BUILD_ID}" \
       srcds.game="tf2" \
       srcds.game_dir="tf"
 
